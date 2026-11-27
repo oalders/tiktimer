@@ -12,7 +12,8 @@ A lightweight macOS menu bar timer for tracking time across multiple jobs.
   a timer's submenu (clicking a timer row only opens the submenu; the bold
   item at the top starts/stops the active timer)
 - Tenths-of-a-second display as a visual cue that the timer is running
-- Timer state persists across restarts (`~/.tiktimer.json`)
+- Timer state persists across restarts (`~/.tiktimer.json`); a running timer
+  resumes on launch, without counting the time the app was closed
 - Audible click feedback (system Pop sound)
 - No dock icon — lives entirely in the menu bar
 
