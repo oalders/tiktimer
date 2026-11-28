@@ -12,7 +12,7 @@ export CGO_CFLAGS := -g -O2 -Wno-deprecated-declarations
 # (golang/go#67799); suppress it. Older linkers (Xcode 14 and earlier) reject
 # the flag and don't emit the warning, so only pass it when the linker accepts it.
 NO_WARN_DUP_LIBS := $(shell echo 'int main(void){return 0;}' | \
-	clang -x c - -o /dev/null -Wl,-no_warn_duplicate_libraries >/dev/null 2>&1 && \
+	$${CC:-clang} -x c - -o /dev/null -Wl,-no_warn_duplicate_libraries >/dev/null 2>&1 && \
 	echo -Wl,-no_warn_duplicate_libraries)
 export CGO_LDFLAGS := -O2 -g $(NO_WARN_DUP_LIBS)
 
@@ -37,8 +37,7 @@ build: ## Build the tiktimer binary
 	CGO_ENABLED=1 go build -o $(BINARY) .
 
 run: app ## Build the app bundle, stop any running instance, and launch it
-	pkill -x $(BINARY) || true
-	sleep 1
+	pkill -x $(BINARY) && sleep 1 || true
 	open $(APP)
 
 app: build ## Build the binary and assemble TikTimer.app
