@@ -26,11 +26,14 @@ const sfDataless = 0x40000000
 const maxLogBytes = 32 << 20
 
 // logFilesToRead lists the CSVs the Today summary sums. A custom logPath is
-// read alone; the default reads every per-machine CSV in the shared iCloud
-// folder, so time logged on the other Mac counts too.
-func logFilesToRead(configPath string) []string {
-	if configPath != "" {
-		return []string{configPath}
+// read alone; a sync repo or the default iCloud folder has every machine's
+// CSV, so time logged on the other Mac counts too.
+func logFilesToRead(d logDest) []string {
+	switch {
+	case d.repo != "":
+		return machineLogsIn(d.repo)
+	case d.path != "":
+		return []string{d.path}
 	}
 	return machineLogsIn(filepath.Dir(defaultLogPath()))
 }
@@ -66,6 +69,9 @@ type todayLog struct {
 type logFlags struct {
 	unreadable bool
 	dataless   bool
+	// syncFailed means the last git sync failed, so other machines' rows may
+	// be stale and this machine's may not have reached the repo.
+	syncFailed bool
 }
 
 // dayStartHour is when a work day begins. Starting at 4 am rather than
@@ -389,6 +395,9 @@ func headlineText(total, target time.Duration, tl todayLog) string {
 	}
 	if tl.dataless {
 		s += " · some logs not downloaded"
+	}
+	if tl.syncFailed {
+		s += " · sync failed"
 	}
 	return s
 }

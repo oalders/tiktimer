@@ -135,7 +135,7 @@ func TestMenuItemsSettingsSubmenu(t *testing.T) {
 	for _, c := range last.Children() {
 		texts = append(texts, c.Text)
 	}
-	want := []string{"Odometer Display", "Daily Target (8h)…", "Copy Log File Path", "Show Log in Finder"}
+	want := []string{"Odometer Display", "Daily Target (8h)…", "Copy Log File Path", "Show Log in Finder", "Sync Logs to Git Repo…"}
 	if !slices.Equal(texts, want) {
 		t.Errorf("Settings children %q want %q", texts, want)
 	}
@@ -891,7 +891,7 @@ func TestTogglePauseOnSleep(t *testing.T) {
 func TestLogDirReady(t *testing.T) {
 	// A configured path is always considered ready (its parent dir is created
 	// on write); only the iCloud default path is gated on iCloud being present.
-	if err := logDirReady("/some/configured/path.csv"); err != nil {
+	if err := logDirReady(logDest{path: "/some/configured/path.csv"}); err != nil {
 		t.Errorf("configured path should be ready, got %v", err)
 	}
 }
@@ -1068,5 +1068,26 @@ func TestLoadDefaultsWhenNoFile(t *testing.T) {
 	a.load()
 	if len(a.timers) != 2 || a.timers[0].Name != "Job 1" || a.timers[1].Name != "Job 2" {
 		t.Errorf("expected two default jobs, got %+v", a.timers)
+	}
+}
+
+func TestTruncate(t *testing.T) {
+	cases := []struct {
+		in   string
+		n    int
+		want string
+	}{
+		{"short", 5, "short"},
+		{"exactly", 5, "exac…"},
+		{"ééééééé", 5, "éééé…"}, // cut on runes, not bytes
+		{"ab", 1, "…"},
+		{"a", 1, "a"},
+		{"abc", 0, ""}, // no room at all: empty, not a panic
+		{"abc", -1, ""},
+	}
+	for _, c := range cases {
+		if got := truncate(c.in, c.n); got != c.want {
+			t.Errorf("truncate(%q, %d) = %q, want %q", c.in, c.n, got, c.want)
+		}
 	}
 }
