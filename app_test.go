@@ -1072,14 +1072,22 @@ func TestLoadDefaultsWhenNoFile(t *testing.T) {
 }
 
 func TestTruncate(t *testing.T) {
-	cases := map[string]string{
-		"short":   "short",
-		"exactly": "exac…",
-		"ééééééé": "éééé…", // cut on runes, not bytes
+	cases := []struct {
+		in   string
+		n    int
+		want string
+	}{
+		{"short", 5, "short"},
+		{"exactly", 5, "exac…"},
+		{"ééééééé", 5, "éééé…"}, // cut on runes, not bytes
+		{"ab", 1, "…"},
+		{"a", 1, "a"},
+		{"abc", 0, ""}, // no room at all: empty, not a panic
+		{"abc", -1, ""},
 	}
-	for in, want := range cases {
-		if got := truncate(in, 5); got != want {
-			t.Errorf("truncate(%q, 5) = %q, want %q", in, got, want)
+	for _, c := range cases {
+		if got := truncate(c.in, c.n); got != c.want {
+			t.Errorf("truncate(%q, %d) = %q, want %q", c.in, c.n, got, c.want)
 		}
 	}
 }

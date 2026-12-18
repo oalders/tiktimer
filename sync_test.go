@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -90,7 +91,7 @@ func syncFixture(t *testing.T) (remote, a, b string) {
 	for _, k := range []string{"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"} {
 		t.Setenv(k, "test@example.com")
 	}
-	setVisibility(t, "PRIVATE")
+	setVisibility(t, "PRIVATE", nil)
 	root := t.TempDir()
 	remote, a, b = filepath.Join(root, "remote.git"), filepath.Join(root, "a"), filepath.Join(root, "b")
 	gitIn(t, root, "init", "--bare", "remote.git")
@@ -115,10 +116,52 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func setVisibility(t *testing.T, v string) {
+// setVisibility makes gh report v and err for every repo. The returned
+// string holds the remote URL last checked.
+func setVisibility(t *testing.T, v string, err error) *string {
+	t.Helper()
 	orig := repoVisibility
-	repoVisibility = func(context.Context, string) (string, error) { return v, nil }
+	var checked string
+	repoVisibility = func(_ context.Context, url string) (string, error) {
+		checked = url
+		return v, err
+	}
 	t.Cleanup(func() { repoVisibility = orig })
+	return &checked
+}
+
+func TestGithubRepo(t *testing.T) {
+	cases := []struct{ url, want string }{
+		{"https://github.com/me/logs.git", "me/logs"},
+		{"https://github.com/me/logs", "me/logs"},
+		{"https://github.com/me/logs/", "me/logs"},
+		{"git@github.com:me/logs.git", "me/logs"},
+		{"ssh://git@github.com/me/logs.git", "me/logs"},
+		{"https://gitlab.com/me/logs.git", ""},
+		{"https://github.com/me", ""},
+		{"https://github.com/me/logs/extra", ""},
+		{"/Users/me/remote.git", ""},
+	}
+	for _, c := range cases {
+		if got := githubRepo(c.url); got != c.want {
+			t.Errorf("githubRepo(%q) = %q, want %q", c.url, got, c.want)
+		}
+	}
+}
+
+func TestCheckSyncRepoVisibility(t *testing.T) {
+	_, a, _ := syncFixture(t)
+	want, err := filepath.EvalSymlinks(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := checkSyncRepo(a); err != nil || got != want {
+		t.Errorf("private repo: got %q, %v; want %q, nil", got, err, want)
+	}
+	setVisibility(t, "PUBLIC", nil)
+	if _, err := checkSyncRepo(a); err == nil || !strings.Contains(err.Error(), "PUBLIC") {
+		t.Errorf("public repo: err = %v, want a PUBLIC refusal", err)
+	}
 }
 
 // TestSyncRepo runs cycles from two clones of one remote, each adding its own
@@ -151,25 +194,64 @@ func TestSyncRepoAbortsFailedRebase(t *testing.T) {
 	if err := syncRepo(a, "A"); err != nil {
 		t.Fatalf("first sync: %v", err)
 	}
-	if err := syncRepo(b, "A"); err == nil {
-		t.Fatal("conflicting sync succeeded")
+	if err := syncRepo(b, "A"); err == nil || !strings.Contains(err.Error(), "git pull") {
+		t.Fatalf("conflicting sync: err = %v, want a git pull failure", err)
 	}
 	for _, d := range []string{"rebase-merge", "rebase-apply"} {
 		if _, err := os.Stat(filepath.Join(b, ".git", d)); err == nil {
 			t.Errorf(".git/%s left behind; later cycles would be stuck", d)
 		}
 	}
+	// Once the conflict is gone upstream, the next cycle must go through.
+	gitIn(t, a, "rm", "-q", "A.csv")
+	gitIn(t, a, "commit", "-m", "drop A.csv")
+	gitIn(t, a, "push")
+	if err := syncRepo(b, "A"); err != nil {
+		t.Errorf("cycle after the conflict cleared: %v", err)
+	}
+}
+
+// TestSyncRepoPushesToCheckedRemote renames the upstream remote away from
+// "origin": the check and the push must both follow it.
+func TestSyncRepoPushesToCheckedRemote(t *testing.T) {
+	remote, a, _ := syncFixture(t)
+	checked := setVisibility(t, "PRIVATE", nil)
+	gitIn(t, a, "remote", "rename", "origin", "logs")
+	writeFile(t, filepath.Join(a, "A.csv"), "a\n")
+	if err := syncRepo(a, "A"); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if *checked != remote {
+		t.Errorf("visibility checked for %q, want %q", *checked, remote)
+	}
+	if got, want := gitIn(t, remote, "rev-parse", "HEAD"), gitIn(t, a, "rev-parse", "HEAD"); got != want {
+		t.Errorf("remote HEAD = %s, want the pushed %s", got, want)
+	}
 }
 
 func TestSyncRepoRefusesPublicRepo(t *testing.T) {
 	remote, a, _ := syncFixture(t)
-	setVisibility(t, "PUBLIC")
+	setVisibility(t, "PUBLIC", nil)
 	before := gitIn(t, remote, "rev-parse", "HEAD")
 	writeFile(t, filepath.Join(a, "A.csv"), "a\n")
-	if err := syncRepo(a, "A"); err == nil || !strings.Contains(err.Error(), "not private") {
-		t.Errorf("err = %v, want a not-private refusal", err)
+	if err := syncRepo(a, "A"); err == nil || !strings.Contains(err.Error(), "PUBLIC") {
+		t.Errorf("err = %v, want a PUBLIC refusal", err)
 	}
 	if after := gitIn(t, remote, "rev-parse", "HEAD"); after != before {
 		t.Error("a public repo received the log commit")
+	}
+}
+
+// TestSyncRepoFailsClosedOnGhError: when gh cannot say, nothing is pushed.
+func TestSyncRepoFailsClosedOnGhError(t *testing.T) {
+	remote, a, _ := syncFixture(t)
+	setVisibility(t, "", errors.New("gh: not logged in"))
+	before := gitIn(t, remote, "rev-parse", "HEAD")
+	writeFile(t, filepath.Join(a, "A.csv"), "a\n")
+	if err := syncRepo(a, "A"); err == nil || !strings.Contains(err.Error(), "gh visibility check: gh: not logged in") {
+		t.Errorf("err = %v, want the gh error", err)
+	}
+	if after := gitIn(t, remote, "rev-parse", "HEAD"); after != before {
+		t.Error("the log commit was pushed though visibility was unknown")
 	}
 }
