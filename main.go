@@ -298,12 +298,23 @@ func colorItems(a *App, tp *Timer, current string) []menuet.MenuItem {
 	return items
 }
 
+// truncate shortens s to at most n runes, ending in "…" when cut, so a long
+// git error cannot stretch the whole menu.
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
+}
+
 // todayItems builds the summary at the top of the menu: a Today headline,
 // the last sync error if any, the stacked day bar, one row per project with a
 // legend dot, then Yesterday and This Week lines, each followed by its
-// per-project breakdown, This Week with a submenu of each day's total. Log files are read once, without
-// holding the mutex. The rows are information only; their click does
-// nothing, but without it AppKit greys them out as disabled.
+// per-project breakdown, This Week with a submenu of each day's total. Log
+// files are read once, without holding the mutex. The rows are information
+// only; their click does nothing, but without it AppKit greys them out as
+// disabled.
 func (a *App) todayItems(now time.Time) []menuet.MenuItem {
 	timers, dest, syncErr, target := a.todaySnapshot(now)
 	today, todayEnd := dayBounds(now)
@@ -324,7 +335,7 @@ func (a *App) todayItems(now time.Time) []menuet.MenuItem {
 		{Text: headlineText(counted, target, tl), FontWeight: menuet.WeightBold, Clicked: func() {}},
 	}
 	if syncErr != "" {
-		items = append(items, menuet.MenuItem{Text: "Sync failed: " + syncErr, Clicked: func() {}})
+		items = append(items, menuet.MenuItem{Text: "Sync failed: " + truncate(syncErr, 80), Clicked: func() {}})
 	}
 	items = append(items, menuet.MenuItem{Image: renderDayBar(projects, target), Clicked: func() {}})
 	for _, p := range projects {

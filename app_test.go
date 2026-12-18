@@ -1070,3 +1070,16 @@ func TestLoadDefaultsWhenNoFile(t *testing.T) {
 		t.Errorf("expected two default jobs, got %+v", a.timers)
 	}
 }
+
+func TestTruncate(t *testing.T) {
+	cases := map[string]string{
+		"short":   "short",
+		"exactly": "exac…",
+		"ééééééé": "éééé…", // cut on runes, not bytes
+	}
+	for in, want := range cases {
+		if got := truncate(in, 5); got != want {
+			t.Errorf("truncate(%q, 5) = %q, want %q", in, got, want)
+		}
+	}
+}

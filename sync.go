@@ -9,14 +9,20 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
 // useLoginShellPATH gives this process the login shell's PATH, once: a
 // GUI-launched app gets only the system dirs, where gh is not.
 var useLoginShellPATH = sync.OnceFunc(func() {
-	if out, err := exec.Command(os.Getenv("SHELL"), "-lc", `printf %s "$PATH"`).Output(); err == nil && len(out) > 0 {
-		os.Setenv("PATH", string(out))
+	// The sentinel skips anything a chatty rc file prints first.
+	const sentinel = "__TIKTIMER_PATH__"
+	out, err := exec.Command(os.Getenv("SHELL"), "-lc", `printf '\n`+sentinel+`%s' "$PATH"`).Output()
+	if i := strings.LastIndex(string(out), sentinel); err == nil && i >= 0 {
+		if path := string(out[i+len(sentinel):]); path != "" {
+			os.Setenv("PATH", path)
+		}
 	}
 })
 
@@ -46,9 +52,12 @@ func (a *App) syncLoop() {
 			err := syncRepo(repo, machineName())
 			if err == nil || try == 2 {
 				a.mu.Lock()
-				a.syncErr = ""
-				if err != nil {
-					a.syncErr = err.Error()
+				// A repo changed mid-cycle must not inherit this one's result.
+				if a.logRepo == repo {
+					a.syncErr = ""
+					if err != nil {
+						a.syncErr = err.Error()
+					}
 				}
 				a.mu.Unlock()
 				break
@@ -64,10 +73,13 @@ func syncRepo(repo, machine string) error {
 	useLoginShellPATH()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	git := func(args ...string) error {
+	run := func(ctx context.Context, args ...string) error {
 		// Clear any configured helper so only gh's is used: no SSH agent or
 		// keychain prompt is reachable from a menu-bar app.
 		cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"}, args...)...)
+		// SIGTERM on timeout lets git remove its index.lock; SIGKILL would not.
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+		cmd.WaitDelay = 5 * time.Second
 		cmd.Dir = repo
 		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=true")
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -77,19 +89,28 @@ func syncRepo(repo, machine string) error {
 		}
 		return nil
 	}
+	git := func(args ...string) error { return run(ctx, args...) }
 	file := machine + ".csv"
 	if _, err := os.Stat(filepath.Join(repo, file)); err == nil {
 		if err := git("add", "--", file); err != nil {
 			return err
 		}
-		if git("diff", "--cached", "--quiet") != nil {
+		if git("diff", "--cached", "--quiet", "--", file) != nil {
 			if err := git("commit", "-m", "Log from "+machine); err != nil {
 				return err
 			}
 		}
 	}
 	if err := git("pull", "--rebase", "--autostash"); err != nil {
-		git("rebase", "--abort")
+		// A fresh context: after a timeout ctx is already done, and a
+		// rebase left in progress would wedge every later cycle.
+		abortCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		run(abortCtx, "rebase", "--abort")
+		return err
+	}
+	// Checked every cycle: the repo may have been made public since setup.
+	if err := requirePrivate(ctx, repo); err != nil {
 		return err
 	}
 	return git("push")
@@ -123,7 +144,32 @@ func checkSyncRepo(dir string) (string, error) {
 		return "", fmt.Errorf("%s is not a git clone", dir)
 	}
 	useLoginShellPATH()
-	cmd := exec.Command("gh", "repo", "view", "--json", "visibility", "-q", ".visibility")
+	if err := requirePrivate(context.Background(), dir); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// requirePrivate fails unless dir's GitHub repo is private, since the CSVs
+// name clients.
+func requirePrivate(ctx context.Context, dir string) error {
+	// Bounded: checkSyncRepo runs this on the menu click path.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	v, err := repoVisibility(ctx, dir)
+	if err != nil {
+		return fmt.Errorf("could not check the repo's visibility with gh: %w", err)
+	}
+	if v != "PRIVATE" {
+		return fmt.Errorf("the GitHub repo is %s, not private; logs name clients", v)
+	}
+	return nil
+}
+
+// repoVisibility asks gh for dir's GitHub repo visibility, e.g. "PRIVATE".
+// A var so tests against local bare remotes can stand in for GitHub.
+var repoVisibility = func(ctx context.Context, dir string) (string, error) {
+	cmd := exec.CommandContext(ctx, "gh", "repo", "view", "--json", "visibility", "-q", ".visibility")
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
@@ -131,10 +177,7 @@ func checkSyncRepo(dir string) (string, error) {
 		if errors.As(err, &ee) {
 			err = fmt.Errorf("%v: %s", err, strings.TrimSpace(string(ee.Stderr)))
 		}
-		return "", fmt.Errorf("could not check the repo's visibility with gh: %w", err)
+		return "", err
 	}
-	if v := strings.TrimSpace(string(out)); v != "PRIVATE" {
-		return "", fmt.Errorf("the GitHub repo is %s, not private; logs name clients", v)
-	}
-	return dir, nil
+	return strings.TrimSpace(string(out)), nil
 }
