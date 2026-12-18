@@ -117,17 +117,41 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 }
 
 // setVisibility makes gh report v and err for every repo. The returned
-// string holds the remote URL last checked.
-func setVisibility(t *testing.T, v string, err error) *string {
+// slice holds the remote URLs checked, in order.
+func setVisibility(t *testing.T, v string, err error) *[]string {
+	t.Helper()
+	return setVisibilityFunc(t, func(string) (string, error) { return v, err })
+}
+
+// setVisibilityFunc makes gh report f(url) for each repo, recording the URLs
+// checked.
+func setVisibilityFunc(t *testing.T, f func(url string) (string, error)) *[]string {
 	t.Helper()
 	orig := repoVisibility
-	var checked string
+	var checked []string
 	repoVisibility = func(_ context.Context, url string) (string, error) {
-		checked = url
-		return v, err
+		checked = append(checked, url)
+		return f(url)
 	}
 	t.Cleanup(func() { repoVisibility = orig })
 	return &checked
+}
+
+// publicAt reports the repo at url PUBLIC and every other PRIVATE.
+func publicAt(url string) func(string) (string, error) {
+	return func(u string) (string, error) {
+		if u == url {
+			return "PUBLIC", nil
+		}
+		return "PRIVATE", nil
+	}
+}
+
+// bareCopy makes a bare clone of remote beside it, as a second GitHub repo.
+func bareCopy(t *testing.T, remote, name string) string {
+	t.Helper()
+	gitIn(t, filepath.Dir(remote), "clone", "-q", "--bare", remote, name)
+	return filepath.Join(filepath.Dir(remote), name)
 }
 
 func TestGithubRepo(t *testing.T) {
@@ -141,6 +165,16 @@ func TestGithubRepo(t *testing.T) {
 		{"https://github.com/me", ""},
 		{"https://github.com/me/logs/extra", ""},
 		{"/Users/me/remote.git", ""},
+		{"https://github.com/me/.git", ""},
+		{"git@github.com:me/logs", "me/logs"},
+		{"https://github.com/me/logs.git/", "me/logs"},
+		{"https://github.com//logs", ""},
+		{"http://github.com/me/logs", ""},
+		// Strict on purpose: credentials in the URL are not recognised.
+		{"https://user@github.com/me/logs", ""},
+		// gh would read a leading "-" as a flag.
+		{"https://github.com/-me/logs", ""},
+		{"git@github.com:me/-logs.git", ""},
 	}
 	for _, c := range cases {
 		if got := githubRepo(c.url); got != c.want {
@@ -212,20 +246,66 @@ func TestSyncRepoAbortsFailedRebase(t *testing.T) {
 }
 
 // TestSyncRepoPushesToCheckedRemote renames the upstream remote away from
-// "origin": the check and the push must both follow it.
+// "origin" and adds a decoy "origin": the check and the push must both
+// follow the upstream.
 func TestSyncRepoPushesToCheckedRemote(t *testing.T) {
 	remote, a, _ := syncFixture(t)
 	checked := setVisibility(t, "PRIVATE", nil)
 	gitIn(t, a, "remote", "rename", "origin", "logs")
+	decoy := bareCopy(t, remote, "decoy.git")
+	gitIn(t, a, "remote", "add", "origin", decoy)
+	before := gitIn(t, decoy, "rev-parse", "HEAD")
 	writeFile(t, filepath.Join(a, "A.csv"), "a\n")
 	if err := syncRepo(a, "A"); err != nil {
 		t.Fatalf("sync: %v", err)
 	}
-	if *checked != remote {
-		t.Errorf("visibility checked for %q, want %q", *checked, remote)
+	if want := []string{remote}; !slices.Equal(*checked, want) {
+		t.Errorf("visibility checked for %q, want %q", *checked, want)
 	}
 	if got, want := gitIn(t, remote, "rev-parse", "HEAD"), gitIn(t, a, "rev-parse", "HEAD"); got != want {
 		t.Errorf("remote HEAD = %s, want the pushed %s", got, want)
+	}
+	if after := gitIn(t, decoy, "rev-parse", "HEAD"); after != before {
+		t.Error("the decoy origin received the push")
+	}
+}
+
+// TestSyncRepoChecksPushURL: a pushurl, not the fetch url, is where git
+// pushes, so it is the repo whose visibility counts.
+func TestSyncRepoChecksPushURL(t *testing.T) {
+	remote, a, _ := syncFixture(t)
+	other := bareCopy(t, remote, "other.git")
+	checked := setVisibilityFunc(t, publicAt(other))
+	gitIn(t, a, "config", "remote.origin.pushurl", other)
+	before := gitIn(t, other, "rev-parse", "HEAD")
+	writeFile(t, filepath.Join(a, "A.csv"), "a\n")
+	if err := syncRepo(a, "A"); err == nil || !strings.Contains(err.Error(), "PUBLIC") {
+		t.Errorf("err = %v, want a PUBLIC refusal", err)
+	}
+	if want := []string{other}; !slices.Equal(*checked, want) {
+		t.Errorf("visibility checked for %q, want %q", *checked, want)
+	}
+	if after := gitIn(t, other, "rev-parse", "HEAD"); after != before {
+		t.Error("the public pushurl received the log commit")
+	}
+}
+
+// TestSyncRepoChecksEveryURL: with two urls git pushes to both, so one
+// public repo among them refuses the push to all.
+func TestSyncRepoChecksEveryURL(t *testing.T) {
+	remote, a, _ := syncFixture(t)
+	other := bareCopy(t, remote, "other.git")
+	setVisibilityFunc(t, publicAt(other))
+	gitIn(t, a, "remote", "set-url", "--add", "origin", other)
+	before := gitIn(t, remote, "rev-parse", "HEAD")
+	writeFile(t, filepath.Join(a, "A.csv"), "a\n")
+	if err := syncRepo(a, "A"); err == nil || !strings.Contains(err.Error(), "PUBLIC") {
+		t.Errorf("err = %v, want a PUBLIC refusal", err)
+	}
+	for _, r := range []string{remote, other} {
+		if after := gitIn(t, r, "rev-parse", "HEAD"); after != before {
+			t.Errorf("%s received the log commit", r)
+		}
 	}
 }
 

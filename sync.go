@@ -80,7 +80,10 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		// The last line is git's summary ("fatal: …"), short enough for a menu row.
-		return "", fmt.Errorf("git %s: %v: %s", args[0], err, lastLine(string(out)))
+		if msg := lastLine(string(out)); msg != "" {
+			return "", fmt.Errorf("git %s: %v: %s", args[0], err, msg)
+		}
+		return "", fmt.Errorf("git %s: %v", args[0], err)
 	}
 	return strings.TrimSpace(string(out)), nil
 }
@@ -163,35 +166,44 @@ func checkSyncRepo(dir string) (string, error) {
 	return dir, nil
 }
 
-// requirePrivate fails unless the GitHub repo of dir's push remote is
-// private, since the CSVs name clients. It returns that remote, so the push
-// goes where the check looked.
+// requirePrivate fails unless every GitHub repo that dir's upstream remote
+// pushes to is private, since the CSVs name clients. It returns that remote,
+// so the push goes where the check looked.
 func requirePrivate(dir string) (string, error) {
 	// Its own bounded context: checkSyncRepo runs this on the menu click
 	// path, and a slow pull must not use up its time.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	remote, err := pushRemote(ctx, dir)
+	remote, err := upstreamRemote(ctx, dir)
 	if err != nil {
 		return "", err
 	}
-	url, err := runGit(ctx, dir, "remote", "get-url", remote)
+	// git push uses every pushurl (or every url when none is set), with
+	// pushInsteadOf applied; --push --all lists exactly those.
+	out, err := runGit(ctx, dir, "remote", "get-url", "--push", "--all", remote)
 	if err != nil {
 		return "", err
 	}
-	v, err := repoVisibility(ctx, url)
-	if err != nil {
-		return "", fmt.Errorf("gh visibility check: %w", err)
+	urls := strings.Fields(out)
+	if len(urls) == 0 {
+		return "", fmt.Errorf("remote %s has no push URL", remote)
 	}
-	if v != "PRIVATE" {
-		return "", fmt.Errorf("the GitHub repo is %s, not private; logs name clients", v)
+	for _, url := range urls {
+		v, err := repoVisibility(ctx, url)
+		if err != nil {
+			return "", fmt.Errorf("gh visibility check: %w", err)
+		}
+		if v != "PRIVATE" {
+			return "", fmt.Errorf("the GitHub repo is %s, not private; logs name clients", v)
+		}
 	}
 	return remote, nil
 }
 
-// pushRemote names the current branch's upstream remote, or "origin" when
-// it has none.
-func pushRemote(ctx context.Context, dir string) (string, error) {
+// upstreamRemote names the current branch's upstream remote, or "origin" when
+// it has none. In syncRepo an upstream always exists (pull --rebase needs
+// it); the origin fallback serves checkSyncRepo.
+func upstreamRemote(ctx context.Context, dir string) (string, error) {
 	branch, err := runGit(ctx, dir, "branch", "--show-current")
 	if err != nil {
 		return "", err
@@ -209,7 +221,9 @@ func githubRepo(url string) string {
 	for _, prefix := range []string{"https://github.com/", "git@github.com:", "ssh://git@github.com/"} {
 		if rest, ok := strings.CutPrefix(url, prefix); ok {
 			rest = strings.TrimSuffix(strings.TrimSuffix(rest, "/"), ".git")
-			if owner, name, ok := strings.Cut(rest, "/"); ok && owner != "" && name != "" && !strings.Contains(name, "/") {
+			if owner, name, ok := strings.Cut(rest, "/"); ok && owner != "" && name != "" && !strings.Contains(name, "/") &&
+				// gh would read a leading "-" as a flag.
+				!strings.HasPrefix(owner, "-") && !strings.HasPrefix(name, "-") {
 				return rest
 			}
 		}
@@ -223,7 +237,8 @@ func githubRepo(url string) string {
 var repoVisibility = func(ctx context.Context, url string) (string, error) {
 	repo := githubRepo(url)
 	if repo == "" {
-		return "", fmt.Errorf("%s is not a GitHub repo", url)
+		// No URL in the message: it may hold a token, and errors reach the menu.
+		return "", errors.New("remote is not a GitHub repo")
 	}
 	out, err := exec.CommandContext(ctx, "gh", "repo", "view", repo, "--json", "visibility", "-q", ".visibility").Output()
 	if err != nil {
