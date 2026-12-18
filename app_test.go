@@ -135,7 +135,7 @@ func TestMenuItemsSettingsSubmenu(t *testing.T) {
 	for _, c := range last.Children() {
 		texts = append(texts, c.Text)
 	}
-	want := []string{"Odometer Display", "Daily Target (8h)…", "Copy Log File Path", "Show Log in Finder"}
+	want := []string{"Odometer Display", "Daily Target (8h)…", "Copy Log File Path", "Show Log in Finder", "Sync Logs to Git Repo…"}
 	if !slices.Equal(texts, want) {
 		t.Errorf("Settings children %q want %q", texts, want)
 	}
@@ -891,7 +891,7 @@ func TestTogglePauseOnSleep(t *testing.T) {
 func TestLogDirReady(t *testing.T) {
 	// A configured path is always considered ready (its parent dir is created
 	// on write); only the iCloud default path is gated on iCloud being present.
-	if err := logDirReady("/some/configured/path.csv"); err != nil {
+	if err := logDirReady(logDest{path: "/some/configured/path.csv"}); err != nil {
 		t.Errorf("configured path should be ready, got %v", err)
 	}
 }
