@@ -193,8 +193,8 @@ func TestCheckSyncRepoVisibility(t *testing.T) {
 		t.Errorf("private repo: got %q, %v; want %q, nil", got, err, want)
 	}
 	setVisibility(t, "PUBLIC", nil)
-	if _, err := checkSyncRepo(a); err == nil || !strings.Contains(err.Error(), "PUBLIC") {
-		t.Errorf("public repo: err = %v, want a PUBLIC refusal", err)
+	if _, err := checkSyncRepo(a); !strings.Contains(errText(err), "remote origin: the GitHub repo is PUBLIC") {
+		t.Errorf("public repo: err = %v, want a PUBLIC refusal naming origin", err)
 	}
 }
 
@@ -227,34 +227,36 @@ func TestRunGit(t *testing.T) {
 	}
 }
 
-// TestRepoVisibilityPinsHost: gh gets "github.com/owner/name", so neither
-// GH_HOST nor a leading "-" in the owner can redirect it.
+// TestRepoVisibilityPinsHost: gh's repo argument always carries the github.com/
+// host, so GH_HOST can't redirect it and a leading "-" owner can't read as a flag.
 func TestRepoVisibilityPinsHost(t *testing.T) {
-	cases := []struct{ script, want, wantErr string }{
-		{"echo PRIVATE", "PRIVATE", ""},
-		{"echo boom >&2; exit 1", "", "gh visibility check: boom"},
+	t.Setenv("GH_HOST", "example.invalid")
+	wantArgv := []string{"repo", "view", "github.com/-me/logs", "--json", "visibility", "-q", ".visibility"}
+	cases := []struct{ name, script, want, wantErr string }{
+		{"ok", "echo PRIVATE", "PRIVATE", ""},
+		{"gh fails", "echo boom >&2; exit 1", "", "gh visibility check: boom"},
 	}
 	for _, c := range cases {
-		bin := t.TempDir()
-		gh, args := filepath.Join(bin, "gh"), filepath.Join(bin, "args")
-		writeFile(t, gh, "#!/bin/sh\nprintf '%s\\n' \"$@\" > '"+args+"'\n"+c.script+"\n")
-		if err := os.Chmod(gh, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-		t.Setenv("GH_HOST", "example.invalid")
-		got, err := repoVisibility(context.Background(), "https://github.com/-me/logs")
-		if got != c.want || errText(err) != c.wantErr {
-			t.Errorf("%s: got %q, %v; want %q, %q", c.script, got, err, c.want, c.wantErr)
-		}
-		argv, err := os.ReadFile(args)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// argv is "repo", "view", then the repo argument.
-		if f := strings.Split(string(argv), "\n"); len(f) < 3 || f[2] != "github.com/-me/logs" {
-			t.Errorf("%s: gh args %q, want repo github.com/-me/logs", c.script, argv)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			bin := t.TempDir()
+			gh, args := filepath.Join(bin, "gh"), filepath.Join(bin, "args")
+			writeFile(t, gh, "#!/bin/sh\nprintf '%s\\n' \"$@\" > '"+args+"'\n"+c.script+"\n")
+			if err := os.Chmod(gh, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			got, err := repoVisibility(context.Background(), "https://github.com/-me/logs")
+			if got != c.want || errText(err) != c.wantErr {
+				t.Errorf("got %q, %v; want %q, %q", got, err, c.want, c.wantErr)
+			}
+			argv, err := os.ReadFile(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if f := strings.Split(strings.TrimSuffix(string(argv), "\n"), "\n"); !slices.Equal(f, wantArgv) {
+				t.Errorf("gh args %q, want %q", f, wantArgv)
+			}
+		})
 	}
 }
 
