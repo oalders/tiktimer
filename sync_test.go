@@ -192,9 +192,10 @@ func TestCheckSyncRepoVisibility(t *testing.T) {
 	if got, err := checkSyncRepo(a); err != nil || got != want {
 		t.Errorf("private repo: got %q, %v; want %q, nil", got, err, want)
 	}
+	gitIn(t, a, "remote", "rename", "origin", "logs")
 	setVisibility(t, "PUBLIC", nil)
-	if _, err := checkSyncRepo(a); !strings.Contains(errText(err), "remote origin: the GitHub repo is PUBLIC") {
-		t.Errorf("public repo: err = %v, want a PUBLIC refusal naming origin", err)
+	if _, err := checkSyncRepo(a); !strings.Contains(errText(err), "remote logs: the GitHub repo is PUBLIC") {
+		t.Errorf("public repo: err = %v, want a PUBLIC refusal naming remote logs", err)
 	}
 }
 
