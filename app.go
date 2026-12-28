@@ -46,6 +46,13 @@ type App struct {
 	lastTick time.Time
 	display  DisplayMode
 	logPath  string // CSV destination; empty means the iCloud default
+	// logRepo is a git clone holding every machine's CSV, synced by syncLoop;
+	// it wins over logPath. Settings changes it at runtime, so read under mu.
+	logRepo string
+	// syncErr is the last sync cycle's error; empty after a success.
+	syncErr string
+	// syncKick asks syncLoop for a cycle; its buffer of one merges kicks.
+	syncKick chan struct{}
 	// dailyTarget is the Today summary's goal; 0 means defaultDailyTarget.
 	dailyTarget time.Duration
 	home        string // base dir for the state file; empty means the OS home dir
@@ -62,6 +69,7 @@ type saveData struct {
 	Active  int         `json:"active"`
 	Display DisplayMode `json:"display,omitempty"`
 	LogPath string      `json:"logPath,omitempty"`
+	LogRepo string      `json:"logRepo,omitempty"`
 	// DailyTargetHours is the Today summary's goal in hours; 0 means 8.
 	DailyTargetHours float64 `json:"dailyTargetHours,omitempty"`
 	// Running is true when the active timer was running, or auto-paused for
@@ -70,7 +78,7 @@ type saveData struct {
 }
 
 func newApp() *App {
-	return &App{active: -1, display: DisplayText}
+	return &App{active: -1, display: DisplayText, syncKick: make(chan struct{}, 1)}
 }
 
 func (a *App) savePath() string {
@@ -85,7 +93,7 @@ func (a *App) save() {
 	a.saveMu.Lock()
 	defer a.saveMu.Unlock()
 	a.mu.Lock()
-	data := saveData{Active: a.active, Display: a.display, LogPath: a.logPath, DailyTargetHours: a.dailyTarget.Hours(), Running: a.running || a.autoPaused}
+	data := saveData{Active: a.active, Display: a.display, LogPath: a.logPath, LogRepo: a.logRepo, DailyTargetHours: a.dailyTarget.Hours(), Running: a.running || a.autoPaused}
 	for _, t := range a.timers {
 		data.Timers = append(data.Timers, *t)
 	}
@@ -153,6 +161,7 @@ func (a *App) load() {
 		a.display = data.Display
 	}
 	a.logPath = data.LogPath
+	a.logRepo = data.LogRepo
 	// The save file can be hand-edited; an out-of-range target falls back to
 	// the default rather than skewing the Today summary.
 	if h := data.DailyTargetHours; h > 0 && h <= 24 {
@@ -535,12 +544,26 @@ func (a *App) setDailyTarget(d time.Duration) {
 	a.saveAsync()
 }
 
+// setLogRepo stores the sync repo ("" stops syncing), drops the old repo's
+// sync error, and syncs a newly set repo right away.
+func (a *App) setLogRepo(repo string) {
+	a.mu.Lock()
+	a.logRepo = repo
+	a.syncErr = ""
+	a.mu.Unlock()
+	a.saveAsync()
+	if repo != "" {
+		a.kickSync()
+	}
+}
+
 // todaySnapshot copies what the summary needs from app state, so the log
 // files can be read without holding the mutex: every timer's unlogged time
 // (including in-flight time for the running timer) and the work day it counts
-// on, the log path, and the daily target. now is the caller's, so the days
-// here match the ones the caller buckets the logs into.
-func (a *App) todaySnapshot(now time.Time) (timers []timerTime, logPath string, target time.Duration) {
+// on, where the logs live, whether the last sync failed, and the daily
+// target. now is the caller's, so the days here match the ones the caller
+// buckets the logs into.
+func (a *App) todaySnapshot(now time.Time) (timers []timerTime, dest logDest, syncErr string, target time.Duration) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	today, _ := dayBounds(now)
@@ -555,19 +578,29 @@ func (a *App) todaySnapshot(now time.Time) (timers []timerTime, logPath string, 
 		}
 		timers = append(timers, timerTime{Name: t.Name, Elapsed: acc, Color: t.Color, Excluded: t.ExcludeFromToday, Day: day})
 	}
-	return timers, a.logPath, a.targetLocked()
+	return timers, logDest{a.logPath, a.logRepo}, a.syncErr, a.targetLocked()
 }
 
-// logDirReady reports an error when the log destination is not usable. For the
-// default (empty) path it requires iCloud Drive to be present, since otherwise
-// MkdirAll would create a plain local folder that never syncs.
-func logDirReady(configPath string) error {
-	if configPath == "" {
-		if _, err := os.Stat(defaultLogDir()); err != nil {
-			return err
-		}
+// logDest returns where the logs live.
+func (a *App) logDest() logDest {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return logDest{a.logPath, a.logRepo}
+}
+
+// logDirReady reports an error when the log destination is not usable. A sync
+// repo, or iCloud Drive for the default path, must already exist, since
+// otherwise MkdirAll would create a plain local folder that never syncs.
+func logDirReady(d logDest) error {
+	dir := defaultLogDir()
+	switch {
+	case d.repo != "":
+		dir = d.repo
+	case d.path != "":
+		return nil
 	}
-	return nil
+	_, err := os.Stat(dir)
+	return err
 }
 
 // logSuccessMessage builds the confirmation text shown after a row is written.

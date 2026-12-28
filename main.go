@@ -164,12 +164,18 @@ func (a *App) logAndReset(target *Timer) {
 	}
 	note := values[1]
 
-	if err := logDirReady(a.logPath); err != nil {
-		menuet.App().Alert(menuet.Alert{
+	dest := a.logDest()
+	if err := logDirReady(dest); err != nil {
+		alert := menuet.Alert{
 			MessageText:     "iCloud Drive not found",
 			InformativeText: "Enable iCloud Drive or set \"logPath\" in ~/.tiktimer.json. Nothing was logged.",
 			Buttons:         []string{"OK"},
-		})
+		}
+		if dest.repo != "" {
+			alert.MessageText = "Sync repo not found"
+			alert.InformativeText = fmt.Sprintf("%v\n\nChoose it again in Settings › Sync Logs to Git Repo…. Nothing was logged.", err)
+		}
+		menuet.App().Alert(alert)
 		return
 	}
 
@@ -182,7 +188,7 @@ func (a *App) logAndReset(target *Timer) {
 		snap.name = name
 	}
 	timestamp := when.Format(time.RFC3339)
-	logPath := resolveLogPath(a.logPath)
+	logPath := resolveLogPath(dest)
 	if err := appendLogRow(logPath, timestamp, snap.name, durStr, hoursStr, note, tracked); err != nil {
 		menuet.App().Alert(menuet.Alert{
 			MessageText:     "Could not write log",
@@ -191,6 +197,7 @@ func (a *App) logAndReset(target *Timer) {
 		})
 		return
 	}
+	a.kickSync()
 
 	// Warnings go first: a banner truncates long text, and the path is the
 	// least important part.
@@ -216,7 +223,7 @@ func (a *App) logAndReset(target *Timer) {
 // shown either way, so a pbcopy failure still leaves the user able to copy it
 // by hand from the alert.
 func (a *App) copyLogPath() {
-	logPath := resolveLogPath(a.logPath)
+	logPath := resolveLogPath(a.logDest())
 	err := copyToClipboard(logPath)
 
 	menuet.App().Alert(menuet.Alert{
@@ -291,14 +298,28 @@ func colorItems(a *App, tp *Timer, current string) []menuet.MenuItem {
 	return items
 }
 
+// truncate shortens s to at most n runes, ending in "…" when cut, so a long
+// git error cannot stretch the whole menu.
+func truncate(s string, n int) string {
+	if n < 1 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n-1]) + "…"
+}
+
 // todayItems builds the summary at the top of the menu: a Today headline,
-// the stacked day bar, one row per project with a legend dot, then Yesterday
-// and This Week lines, each followed by its per-project breakdown, This Week
-// with a submenu of each day's total. Log files are read once, without
-// holding the mutex. The rows are information only; their click does
-// nothing, but without it AppKit greys them out as disabled.
+// the last sync error if any, the stacked day bar, one row per project with a
+// legend dot, then Yesterday and This Week lines, each followed by its
+// per-project breakdown, This Week with a submenu of each day's total. Log
+// files are read once, without holding the mutex. The rows are information
+// only; their click does nothing, but without it AppKit greys them out as
+// disabled.
 func (a *App) todayItems(now time.Time) []menuet.MenuItem {
-	timers, logPath, target := a.todaySnapshot(now)
+	timers, dest, syncErr, target := a.todaySnapshot(now)
 	today, todayEnd := dayBounds(now)
 	yesterday := today.AddDate(0, 0, -1)
 	weekStart := weekBounds(now)
@@ -306,16 +327,20 @@ func (a *App) todayItems(now time.Time) []menuet.MenuItem {
 	if yesterday.Before(from) {
 		from = yesterday // on Monday, yesterday is in the previous week
 	}
-	days, flags := readLogged(logFilesToRead(logPath), from, todayEnd)
+	days, flags := readLogged(logFilesToRead(dest), from, todayEnd)
 	tl := days.day(today)
 	tl.logFlags = flags
+	tl.syncFailed = syncErr != ""
 	projects := buildDaySummary(onDay(timers, today), tl)
 
 	counted, _ := dayTotals(projects)
 	items := []menuet.MenuItem{
 		{Text: headlineText(counted, target, tl), FontWeight: menuet.WeightBold, Clicked: func() {}},
-		{Image: renderDayBar(projects, target), Clicked: func() {}},
 	}
+	if syncErr != "" {
+		items = append(items, menuet.MenuItem{Text: "Sync failed: " + truncate(syncErr, 80), Clicked: func() {}})
+	}
+	items = append(items, menuet.MenuItem{Image: renderDayBar(projects, target), Clicked: func() {}})
 	for _, p := range projects {
 		if !p.ShowRow() {
 			continue
@@ -369,12 +394,14 @@ func breakdown(timers []timerTime, days loggedDays, first, last time.Time) (tota
 	return total, rows
 }
 
-// revealLog shows the log in Finder: the file itself for a custom logPath,
-// otherwise the shared iCloud folder holding every machine's CSV.
-func revealLog(logPath string) {
+// revealLog shows the log in Finder: this machine's file for a sync repo or
+// custom logPath, otherwise the shared iCloud folder holding every machine's
+// CSV.
+func revealLog(d logDest) {
 	target := filepath.Dir(defaultLogPath())
 	reveal := false
-	if logPath != "" {
+	if d.repo != "" || d.path != "" {
+		logPath := resolveLogPath(d)
 		target = filepath.Dir(logPath)
 		if _, err := os.Stat(logPath); err == nil {
 			target, reveal = logPath, true
@@ -416,6 +443,39 @@ func (a *App) setDailyTargetPrompt() {
 		return
 	}
 	a.setDailyTarget(d)
+}
+
+// syncRepoPrompt sets, changes or clears the git repo the logs sync through.
+// With one set it first offers to stop syncing; a new folder is vetted by
+// checkSyncRepo before it is used.
+func (a *App) syncRepoPrompt() {
+	if repo := a.logDest().repo; repo != "" {
+		response := menuet.App().Alert(menuet.Alert{
+			MessageText:     "Sync Logs to Git Repo",
+			InformativeText: "Logs are written to and synced through:\n\n" + repo,
+			Buttons:         []string{"Choose Another…", "Stop Syncing", "Cancel"},
+		})
+		if response.Button == 1 {
+			a.setLogRepo("")
+		}
+		if response.Button != 0 {
+			return
+		}
+	}
+	out, err := exec.Command("osascript", "-e", `POSIX path of (choose folder with prompt "Choose a local clone of a private GitHub repo for your logs:")`).Output()
+	if err != nil {
+		return // Cancel
+	}
+	repo, err := checkSyncRepo(strings.TrimSpace(string(out)))
+	if err != nil {
+		menuet.App().Alert(menuet.Alert{
+			MessageText:     "Invalid sync repo",
+			InformativeText: fmt.Sprintf("%v\n\nNothing was changed.", err),
+			Buttons:         []string{"OK"},
+		})
+		return
+	}
+	a.setLogRepo(repo)
 }
 
 // toggleWithSound starts or stops the active timer and plays the matching cue.
@@ -523,11 +583,16 @@ func (a *App) menuItems() []menuet.MenuItem {
 
 	// Settings are grouped apart from the everyday actions; menuet adds Start at
 	// Login and Quit right after this.
+	syncText := "Sync Logs to Git Repo…"
+	if a.logRepo != "" {
+		syncText = fmt.Sprintf("Sync Logs to Git Repo (%s)…", filepath.Base(a.logRepo))
+	}
 	settings := []menuet.MenuItem{
 		{Text: "Odometer Display", State: a.display == DisplayOdometer, Clicked: a.toggleDisplay},
 		{Text: fmt.Sprintf("Daily Target (%s)…", formatCompact(a.targetLocked())), Clicked: a.setDailyTargetPrompt},
 		{Text: "Copy Log File Path", Clicked: a.copyLogPath},
-		{Text: "Show Log in Finder", Clicked: func() { revealLog(a.logPath) }},
+		{Text: "Show Log in Finder", Clicked: func() { revealLog(a.logDest()) }},
+		{Text: syncText, Clicked: a.syncRepoPrompt},
 	}
 	items = append(items,
 		menuet.MenuItem{Type: menuet.Separator},
@@ -544,6 +609,7 @@ func main() {
 	watchSleep(app)
 
 	go app.tick()
+	go app.syncLoop()
 
 	menuet.App().Label = "com.github.oalders.tiktimer"
 	menuet.App().Children = app.menuItems

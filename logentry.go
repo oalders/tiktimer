@@ -128,10 +128,18 @@ func defaultLogPath() string {
 	return filepath.Join(defaultLogDir(), "tiktimer", machineName()+".csv")
 }
 
-// resolveLogPath returns configPath if set, otherwise the iCloud default.
-func resolveLogPath(configPath string) string {
-	if configPath != "" {
-		return configPath
+// logDest is where logs live: a sync repo wins over a custom path, and with
+// neither set they go to the shared iCloud folder.
+type logDest struct{ path, repo string }
+
+// resolveLogPath returns the CSV Log & Reset writes: this machine's file in
+// the sync repo, else the custom path, else the iCloud default.
+func resolveLogPath(d logDest) string {
+	switch {
+	case d.repo != "":
+		return filepath.Join(d.repo, machineName()+".csv")
+	case d.path != "":
+		return d.path
 	}
 	return defaultLogPath()
 }

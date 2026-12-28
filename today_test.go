@@ -292,7 +292,7 @@ func TestHeadlineText(t *testing.T) {
 		{"just under", 7*time.Hour + 59*time.Minute + 30*time.Second, todayLog{}, "Today  07:59 of 8h · 00:01 to go"},
 		{"exact", target, todayLog{}, "Today  08:00 of 8h · target reached"},
 		{"over", 9*time.Hour + 15*time.Minute, todayLog{}, "Today  09:15 of 8h · 01:15 over"},
-		{"flags", 0, todayLog{logFlags: logFlags{unreadable: true, dataless: true}}, "Today  00:00 of 8h · 08:00 to go · log unreadable · some logs not downloaded"},
+		{"flags", 0, todayLog{logFlags: logFlags{unreadable: true, dataless: true, syncFailed: true}}, "Today  00:00 of 8h · 08:00 to go · log unreadable · some logs not downloaded · sync failed"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -530,7 +530,7 @@ func TestTodaySnapshot(t *testing.T) {
 	a.lastTick = now.Add(-time.Minute)
 
 	// Stopped: the active timer reports exactly its accumulated time.
-	timers, _, target := a.todaySnapshot(now)
+	timers, _, _, target := a.todaySnapshot(now)
 	if len(timers) != 2 || timers[0].Elapsed != time.Hour || timers[1].Elapsed != 10*time.Minute {
 		t.Fatalf("stopped: timers = %+v", timers)
 	}
@@ -543,7 +543,7 @@ func TestTodaySnapshot(t *testing.T) {
 
 	// Running: only the active timer gains in-flight time.
 	a.running = true
-	timers, _, _ = a.todaySnapshot(now)
+	timers, _, _, _ = a.todaySnapshot(now)
 	if timers[0].Elapsed != time.Hour {
 		t.Errorf("inactive timer changed: %v", timers[0].Elapsed)
 	}
@@ -615,7 +615,7 @@ func TestTodaySnapshotDatesLeftoversToLastRunDay(t *testing.T) {
 	a.running = true
 	a.lastTick = now
 
-	timers, _, _ := a.todaySnapshot(now)
+	timers, _, _, _ := a.todaySnapshot(now)
 	if len(timers) != 3 {
 		t.Fatalf("timers = %+v, want all three kept for stable colors", timers)
 	}
@@ -814,7 +814,7 @@ func TestTodayItemsHeadlineLeavesOutExcluded(t *testing.T) {
 	}
 	// The bar and legend dots are drawn from the same summary; each dot is
 	// hatched only for the excluded project.
-	timers, _, target := a.todaySnapshot(now)
+	timers, _, _, target := a.todaySnapshot(now)
 	projects := buildDaySummary(timers, todayLog{})
 	if items[1].Image != renderDayBar(projects, target) {
 		t.Error("bar is not drawn from the summary's projects")

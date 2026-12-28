@@ -55,7 +55,8 @@ The dropdown menu opens with a Start/Stop item for the active timer, then a
 project (solid = logged, lighter = still on a timer), and one row per project
 with its entry count. A day runs from 4 am to 4 am, so late-night work counts
 toward the evening it belongs to. It sums today's rows from every machine's
-log in the iCloud `tiktimer` folder (or your custom `logPath`), plus whatever
+log in the iCloud `tiktimer` folder (or your git sync repo, see below, or your
+custom `logPath`), plus whatever
 is on your timers now. Durations in the menu read hours and minutes, e.g.
 `08:32` or `48:03`; only the menu-bar title shows seconds.
 
@@ -85,7 +86,34 @@ The dropdown menu also lets you:
   a leading `'` so a spreadsheet won't run it as a formula
 - Add timers
 - Change settings from the **Settings** submenu: Odometer Display, the
-  Daily Target (default 8h), Copy Log File Path, and Show Log in Finder
+  Daily Target (default 8h), Copy Log File Path, Show Log in Finder, and
+  Sync Logs to Git Repo
+
+## Syncing logs through a private git repo
+
+To read your logs from somewhere iCloud can't reach (a phone, or Claude in
+the cloud), keep them in a clone of a private GitHub repo instead. Each Mac
+then writes `<repo>/<machine>.csv`, the summary reads every machine's CSV in
+the clone, and after each Log & Reset (and hourly) TikTimer commits its own
+CSV, runs `git pull --rebase`, and pushes. A failed sync never blocks logging:
+the row is written first, the sync is retried, and the Today headline shows
+`sync failed` with the error below it until a sync succeeds.
+
+- Use a separate, **private** repo, never the TikTimer repo: the CSVs name
+  clients. TikTimer refuses a repo GitHub doesn't report as private.
+- Clone it over HTTPS and run `gh auth login`: TikTimer authenticates through
+  `gh`, since a menu-bar app has no SSH agent.
+- Keep the clone out of iCloud Drive and `~/Library/CloudStorage` (and out of
+  Desktop and Documents if iCloud syncs those); syncing a `.git` folder
+  corrupts it.
+- Seed the repo once by copying the existing CSVs from the iCloud `tiktimer`
+  folder into it, then commit and push.
+- Choose the clone on each Mac with **Settings › Sync Logs to Git Repo…**;
+  choose it again to stop syncing.
+- Anything else that reads the repo (e.g. Claude in the cloud) must stay
+  read-only. Each CSV has one writer, its Mac, which keeps every rebase
+  conflict-free; make corrections on that Mac.
+- Only logged time is in the repo; time still on a timer isn't.
 
 ## Development
 

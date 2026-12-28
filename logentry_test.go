@@ -37,10 +37,10 @@ func TestFormatEntryFields(t *testing.T) {
 }
 
 func TestResolveLogPath(t *testing.T) {
-	if got := resolveLogPath("/tmp/custom.csv"); got != "/tmp/custom.csv" {
+	if got := resolveLogPath(logDest{path: "/tmp/custom.csv"}); got != "/tmp/custom.csv" {
 		t.Errorf("non-empty config: got %q want %q", got, "/tmp/custom.csv")
 	}
-	got := resolveLogPath("")
+	got := resolveLogPath(logDest{})
 	want := defaultLogPath()
 	if got != want {
 		t.Errorf("empty config: got %q want %q", got, want)
