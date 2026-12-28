@@ -198,11 +198,63 @@ func TestCheckSyncRepoVisibility(t *testing.T) {
 	}
 }
 
-func TestRunGitErrorWithoutOutput(t *testing.T) {
+// errText is err's message, or "" for nil.
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// TestRunGit: stdout alone is the result; stderr's last line feeds the error.
+func TestRunGit(t *testing.T) {
 	_, a, _ := syncFixture(t)
-	_, err := runGit(context.Background(), a, "config", "--get", "no.such.key")
-	if err == nil || err.Error() != "git config: exit status 1" {
-		t.Errorf("err = %v, want exactly %q", err, "git config: exit status 1")
+	gitIn(t, a, "config", "alias.noisy", "!echo warning >&2; echo ok")
+	gitIn(t, a, "config", "alias.fails", "!echo out; echo boom >&2; exit 3")
+	cases := []struct {
+		args          []string
+		want, wantErr string
+	}{
+		{[]string{"noisy"}, "ok", ""},
+		{[]string{"fails"}, "", "git fails: exit status 3: boom"},
+		{[]string{"config", "--get", "no.such.key"}, "", "git config: exit status 1"},
+	}
+	for _, c := range cases {
+		got, err := runGit(context.Background(), a, c.args...)
+		if got != c.want || errText(err) != c.wantErr {
+			t.Errorf("runGit(%q) = %q, %v; want %q, %q", c.args, got, err, c.want, c.wantErr)
+		}
+	}
+}
+
+// TestRepoVisibilityPinsHost: gh gets "github.com/owner/name", so neither
+// GH_HOST nor a leading "-" in the owner can redirect it.
+func TestRepoVisibilityPinsHost(t *testing.T) {
+	cases := []struct{ script, want, wantErr string }{
+		{"echo PRIVATE", "PRIVATE", ""},
+		{"echo boom >&2; exit 1", "", "gh visibility check: boom"},
+	}
+	for _, c := range cases {
+		bin := t.TempDir()
+		gh, args := filepath.Join(bin, "gh"), filepath.Join(bin, "args")
+		writeFile(t, gh, "#!/bin/sh\nprintf '%s\\n' \"$@\" > '"+args+"'\n"+c.script+"\n")
+		if err := os.Chmod(gh, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("GH_HOST", "example.invalid")
+		got, err := repoVisibility(context.Background(), "https://github.com/-me/logs")
+		if got != c.want || errText(err) != c.wantErr {
+			t.Errorf("%s: got %q, %v; want %q, %q", c.script, got, err, c.want, c.wantErr)
+		}
+		argv, err := os.ReadFile(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// argv is "repo", "view", then the repo argument.
+		if f := strings.Split(string(argv), "\n"); len(f) < 3 || f[2] != "github.com/-me/logs" {
+			t.Errorf("%s: gh args %q, want repo github.com/-me/logs", c.script, argv)
+		}
 	}
 }
 

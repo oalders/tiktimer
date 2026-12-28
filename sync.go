@@ -197,7 +197,7 @@ func requirePrivate(dir string) (string, error) {
 			return "", fmt.Errorf("remote %s: %w", remote, err)
 		}
 		if v != "PRIVATE" {
-			return "", fmt.Errorf("the GitHub repo is %s, not private; logs name clients", v)
+			return "", fmt.Errorf("remote %s: the GitHub repo is %s, not private; logs name clients", remote, v)
 		}
 	}
 	return remote, nil
