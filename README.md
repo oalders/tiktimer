@@ -102,7 +102,9 @@ the row is written first, the sync is retried, and the Today headline shows
 - Use a separate, **private** repo, never the TikTimer repo: the CSVs name
   clients. TikTimer refuses a repo GitHub doesn't report as private.
 - Clone it over HTTPS and run `gh auth login`: TikTimer authenticates through
-  `gh`, since a menu-bar app has no SSH agent.
+  `gh`, since a menu-bar app has no SSH agent. HTTPS plus `gh` is the
+  supported setup; an SSH config or `core.sshCommand` host override is
+  outside what the privacy check guarantees.
 - Keep the clone out of iCloud Drive and `~/Library/CloudStorage` (and out of
   Desktop and Documents if iCloud syncs those); syncing a `.git` folder
   corrupts it.

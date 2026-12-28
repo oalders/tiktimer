@@ -172,9 +172,9 @@ func TestGithubRepo(t *testing.T) {
 		{"http://github.com/me/logs", ""},
 		// Strict on purpose: credentials in the URL are not recognised.
 		{"https://user@github.com/me/logs", ""},
-		// gh would read a leading "-" as a flag.
-		{"https://github.com/-me/logs", ""},
-		{"git@github.com:me/-logs.git", ""},
+		// Safe as gh args: repoVisibility prefixes "github.com/".
+		{"https://github.com/-me/logs", "-me/logs"},
+		{"git@github.com:me/-logs.git", "me/-logs"},
 	}
 	for _, c := range cases {
 		if got := githubRepo(c.url); got != c.want {
@@ -195,6 +195,74 @@ func TestCheckSyncRepoVisibility(t *testing.T) {
 	setVisibility(t, "PUBLIC", nil)
 	if _, err := checkSyncRepo(a); err == nil || !strings.Contains(err.Error(), "PUBLIC") {
 		t.Errorf("public repo: err = %v, want a PUBLIC refusal", err)
+	}
+}
+
+func TestRunGitErrorWithoutOutput(t *testing.T) {
+	_, a, _ := syncFixture(t)
+	_, err := runGit(context.Background(), a, "config", "--get", "no.such.key")
+	if err == nil || err.Error() != "git config: exit status 1" {
+		t.Errorf("err = %v, want exactly %q", err, "git config: exit status 1")
+	}
+}
+
+// TestCheckSyncRepoHidesToken: a non-GitHub URL's credentials stay out of the
+// error, which reaches the menu.
+func TestCheckSyncRepoHidesToken(t *testing.T) {
+	realVisibility := repoVisibility
+	_, a, _ := syncFixture(t)
+	gitIn(t, a, "remote", "set-url", "origin", "https://user:SECRETTOKEN@gitlab.com/me/logs.git")
+	// githubRepo rejects the URL before gh would run.
+	repoVisibility = realVisibility
+	_, err := checkSyncRepo(a)
+	if err == nil || !strings.Contains(err.Error(), "not a GitHub repo") || strings.Contains(err.Error(), "SECRETTOKEN") {
+		t.Errorf("err = %v, want a token-free not-a-GitHub-repo refusal", err)
+	}
+}
+
+func TestUpstreamRemoteFallsBackToOrigin(t *testing.T) {
+	_, a, _ := syncFixture(t)
+	gitIn(t, a, "checkout", "-q", "-b", "nobranch")
+	if got, err := upstreamRemote(context.Background(), a); err != nil || got != "origin" {
+		t.Errorf("upstreamRemote = %q, %v; want origin", got, err)
+	}
+}
+
+// TestRequirePrivateChecksRewrittenURLs: insteadOf and pushInsteadOf change
+// where git pushes, so the rewritten URLs are the ones checked.
+func TestRequirePrivateChecksRewrittenURLs(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, a, remote, other string) []string
+	}{
+		{"insteadOf", func(t *testing.T, a, remote, other string) []string {
+			gitIn(t, a, "config", "url."+other+".insteadOf", remote)
+			return []string{other}
+		}},
+		{"pushInsteadOf", func(t *testing.T, a, remote, other string) []string {
+			gitIn(t, a, "config", "url."+other+".pushInsteadOf", remote)
+			return []string{other}
+		}},
+		// The rewrite becomes the remote's only pushurl, so git skips third.
+		{"pushInsteadOf on one of two urls", func(t *testing.T, a, remote, other string) []string {
+			gitIn(t, a, "remote", "set-url", "--add", "origin", bareCopy(t, remote, "third.git"))
+			gitIn(t, a, "config", "url."+other+".pushInsteadOf", remote)
+			return []string{other}
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			remote, a, _ := syncFixture(t)
+			other := bareCopy(t, remote, "other.git")
+			want := c.setup(t, a, remote, other)
+			checked := setVisibility(t, "PRIVATE", nil)
+			if _, err := requirePrivate(a); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(*checked, want) {
+				t.Errorf("visibility checked for %q, want %q", *checked, want)
+			}
+		})
 	}
 }
 
@@ -328,7 +396,7 @@ func TestSyncRepoFailsClosedOnGhError(t *testing.T) {
 	setVisibility(t, "", errors.New("gh: not logged in"))
 	before := gitIn(t, remote, "rev-parse", "HEAD")
 	writeFile(t, filepath.Join(a, "A.csv"), "a\n")
-	if err := syncRepo(a, "A"); err == nil || !strings.Contains(err.Error(), "gh visibility check: gh: not logged in") {
+	if err := syncRepo(a, "A"); err == nil || !strings.Contains(err.Error(), "remote origin: gh: not logged in") {
 		t.Errorf("err = %v, want the gh error", err)
 	}
 	if after := gitIn(t, remote, "rev-parse", "HEAD"); after != before {
