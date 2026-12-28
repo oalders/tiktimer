@@ -67,7 +67,8 @@ func (a *App) syncLoop() {
 	}
 }
 
-// runGit runs git in dir and returns its trimmed output.
+// runGit runs git in dir and returns its trimmed stdout; stderr only feeds
+// the error.
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	// Clear any configured helper so only gh's is used: no SSH agent or
 	// keychain prompt is reachable from a menu-bar app.
@@ -77,11 +78,14 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd.WaitDelay = 5 * time.Second
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_EDITOR=true")
-	out, err := cmd.CombinedOutput()
+	out, err := cmd.Output()
 	if err != nil {
 		// The last line is git's summary ("fatal: …"), short enough for a menu row.
-		if msg := lastLine(string(out)); msg != "" {
-			return "", fmt.Errorf("git %s: %v: %s", args[0], err, msg)
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			if msg := lastLine(string(ee.Stderr)); msg != "" {
+				return "", fmt.Errorf("git %s: %v: %s", args[0], err, msg)
+			}
 		}
 		return "", fmt.Errorf("git %s: %v", args[0], err)
 	}
@@ -184,17 +188,16 @@ func requirePrivate(dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	urls := strings.Fields(out)
-	if len(urls) == 0 {
+	if out == "" {
 		return "", fmt.Errorf("remote %s has no push URL", remote)
 	}
-	for _, url := range urls {
+	for _, url := range strings.Split(out, "\n") {
 		v, err := repoVisibility(ctx, url)
 		if err != nil {
-			return "", fmt.Errorf("gh visibility check: %w", err)
+			return "", fmt.Errorf("remote %s: %w", remote, err)
 		}
 		if v != "PRIVATE" {
-			return "", fmt.Errorf("the GitHub repo is %s, not private; logs name clients", v)
+			return "", fmt.Errorf("remote %s: the GitHub repo is %s, not private; logs name clients", remote, v)
 		}
 	}
 	return remote, nil
@@ -221,9 +224,7 @@ func githubRepo(url string) string {
 	for _, prefix := range []string{"https://github.com/", "git@github.com:", "ssh://git@github.com/"} {
 		if rest, ok := strings.CutPrefix(url, prefix); ok {
 			rest = strings.TrimSuffix(strings.TrimSuffix(rest, "/"), ".git")
-			if owner, name, ok := strings.Cut(rest, "/"); ok && owner != "" && name != "" && !strings.Contains(name, "/") &&
-				// gh would read a leading "-" as a flag.
-				!strings.HasPrefix(owner, "-") && !strings.HasPrefix(name, "-") {
+			if owner, name, ok := strings.Cut(rest, "/"); ok && owner != "" && name != "" && !strings.Contains(name, "/") {
 				return rest
 			}
 		}
@@ -237,16 +238,18 @@ func githubRepo(url string) string {
 var repoVisibility = func(ctx context.Context, url string) (string, error) {
 	repo := githubRepo(url)
 	if repo == "" {
-		// No URL in the message: it may hold a token, and errors reach the menu.
-		return "", errors.New("remote is not a GitHub repo")
+		// This message leaves out the URL, which may hold a token; git's own
+		// errors from runGit pass through as is.
+		return "", errors.New("not a GitHub repo")
 	}
-	out, err := exec.CommandContext(ctx, "gh", "repo", "view", repo, "--json", "visibility", "-q", ".visibility").Output()
+	// The host prefix pins github.com, whatever GH_HOST says.
+	out, err := exec.CommandContext(ctx, "gh", "repo", "view", "github.com/"+repo, "--json", "visibility", "-q", ".visibility").Output()
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && strings.TrimSpace(string(ee.Stderr)) != "" {
 			err = errors.New(lastLine(string(ee.Stderr)))
 		}
-		return "", err
+		return "", fmt.Errorf("gh visibility check: %w", err)
 	}
 	return strings.TrimSpace(string(out)), nil
 }
